@@ -163,7 +163,7 @@ impl Voice {
 /// [`TonoAudio::play`] does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Play {
-    /// Starting gain (1.0 = unity), applied from the first sample.
+    /// Starting gain (1.0 = unity). A non-finite gain skips the play.
     pub gain: f32,
     /// Stereo balance, −1 (left) to +1 (right). The engine's balance law:
     /// the far side is attenuated and the near side stays at unity, so a
@@ -431,6 +431,9 @@ impl TonoAudio {
         let Some(clip) = self.clip(sound) else {
             return Voice::INERT;
         };
+        if !play.gain.is_finite() {
+            return Voice::INERT;
+        }
         let play = self.varied(clip.variation, play);
         let frames = clip.samples();
         let voice = Voice(next_id());
@@ -458,25 +461,30 @@ impl TonoAudio {
         self.send(Command::Stop(voice.0));
     }
 
-    /// Set a voice's gain (0..).
+    /// Set a voice's gain (0..). Non-finite changes leave the current fade intact.
     pub fn set_gain(&self, voice: Voice, gain: f32) {
-        self.send(Command::Gain(voice.0, gain));
+        if gain.is_finite() {
+            self.send(Command::Gain(voice.0, gain));
+        }
     }
 
     /// Set a voice's left and right levels, slewing linearly over `ramp` —
     /// for a continuous, panned bed (wind that follows speed, a stream that
     /// moves with the camera). Start the bed with
     /// [`play_looping`](Self::play_looping) or a looping [`Play`] and call
-    /// this as often as the game likes.
+    /// this as often as the game likes. If either level is non-finite the
+    /// current fade continues unchanged.
     ///
     /// Beds are voices, not music: [`music_pause`](Self::music_pause) and
     /// [`music_reset`](Self::music_reset) leave them playing. The levels map
     /// onto the voice's gain (the louder side) and pan (the engine's balance
     /// law), so a later [`set_gain`](Self::set_gain) scales both sides.
     pub fn set_levels(&self, voice: Voice, levels: [f32; 2], ramp: std::time::Duration) {
-        let level = |x: f32| if x.is_nan() { 0.0 } else { x.max(0.0) };
+        if !levels.iter().all(|x| x.is_finite()) {
+            return;
+        }
         let frames = (ramp.as_secs_f64() * self.inner.sample_rate as f64).round();
-        let levels = [level(levels[0]), level(levels[1])];
+        let levels = levels.map(|x| x.max(0.0));
         self.send(Command::Levels(voice.0, levels, frames as u32));
     }
 
@@ -745,18 +753,21 @@ impl TonoAudio {
 
     /// Set the master output gain applied to the whole bus (SFX + music),
     /// `0.0..=1.0` — a global volume knob. Clamped, and ramped over 10 ms so
-    /// a change never steps.
+    /// a change never steps. Non-finite changes are ignored.
     pub fn set_master_gain(&self, gain: f32) {
-        let gain = if gain.is_nan() { 0.0 } else { gain };
-        self.send(Command::MasterGain(gain.clamp(0.0, 1.0)));
+        if gain.is_finite() {
+            self.send(Command::MasterGain(gain.clamp(0.0, 1.0)));
+        }
     }
 
     /// Set the music bus gain (the bed, its sections and stingers),
     /// `0.0..=1.0`, ramped linearly over `ramp`. Separate from
     /// [`music_duck`](Self::music_duck) and the intensity cross-fade, which
-    /// keep working underneath it — a settings slider or a scene fade.
+    /// keep working underneath it. Non-finite changes are ignored.
     pub fn set_music_gain(&self, gain: f32, ramp: std::time::Duration) {
-        let gain = if gain.is_nan() { 0.0 } else { gain };
+        if !gain.is_finite() {
+            return;
+        }
         let frames = (ramp.as_secs_f64() * self.inner.sample_rate as f64).round();
         self.send(Command::MusicGain(gain.clamp(0.0, 1.0), frames as u32));
     }

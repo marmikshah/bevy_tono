@@ -198,7 +198,10 @@ impl Mixer {
         // Master gain, the optional limiter, then the clamp.
         for o in out.as_chunks_mut::<2>().0 {
             let g = self.master_gain.tick();
-            let (mut l, mut r) = (o[0] * g, o[1] * g);
+            // A sum of even finite gains can overflow. Keep invalid values
+            // out of the limiter's state and the device buffer.
+            let mut l = finite_or_zero(o[0] * g);
+            let mut r = finite_or_zero(o[1] * g);
             if let Some(limiter) = &mut self.limiter {
                 let g = limiter.gain(l, r);
                 (l, r) = (l * g, r * g);
@@ -381,7 +384,7 @@ impl Ramp {
 }
 
 fn finite_or_zero(x: f32) -> f32 {
-    if x.is_nan() { 0.0 } else { x }
+    if x.is_finite() { x } else { 0.0 }
 }
 
 /// `ms` milliseconds in frames, rounded as [`tono_core::runtime::Tween::ms`] rounds.
@@ -422,7 +425,7 @@ impl LimiterState {
         let frames = (limiter.release.as_secs_f32() * sample_rate as f32).max(1.0);
         LimiterState {
             ceiling: limiter.ceiling.clamp(0.0, 1.0),
-            release: 1.0 - (-1.0 / frames).exp(),
+            release: -libm::expm1f(-1.0 / frames),
             gain: 1.0,
         }
     }

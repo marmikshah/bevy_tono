@@ -18,6 +18,8 @@ bevy = { version = "0.19", default-features = false, features = ["std", "bevy_wi
 # Keep the existing 1.x floor. Playback supports both 1.12 and 1.13.
 tono-core = "1.12"
 cpal = "0.17.1"
+# Portable coefficients for the optional per-voice filter and output limiter.
+libm = { version = "0.2", default-features = false }
 anyhow = "1.0"
 
 # Examples need a real windowed app; that platform stack lives here so the lib
