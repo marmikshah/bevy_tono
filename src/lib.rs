@@ -21,12 +21,11 @@
 //! # fn on_jump(audio: Res<TonoAudio>, sfx: Res<Sfx>) { audio.play(sfx.0); }
 //! ```
 //!
-//! The audio callback owns the mixer. [`TonoAudio`] sends it commands down a
-//! lock-free queue and reads its state back from atomics, so a game-thread
-//! call never blocks or drops an output buffer. Every render — one-shots,
-//! stingers, stems, sections — runs on the calling thread before the command
-//! is sent. If no audio device is present the mixer drains in real time into
-//! silence, so the music clock still advances.
+//! The audio callback owns the mixer. [`TonoAudio`] sends it commands and
+//! reads state back from atomics. Sounds, stingers, stems and sections are
+//! rendered before they reach the callback. Use [`TonoAudio::prewarm`] to
+//! render sounds on a worker during loading. With no device, the mixer
+//! drains in real time into silence so the music clock still advances.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -37,7 +36,7 @@ use bevy::prelude::*;
 use tono_core::adaptive::LoopBuffer;
 use tono_core::dsl::SoundDoc;
 use tono_core::instrument::{Instrument, InstrumentDesign};
-use tono_core::runtime::{Engine, PatchId, PreparedVoice, Spawn, Transport};
+use tono_core::runtime::Transport;
 
 /// A voice's importance under [`TonoAudio::set_max_voices`], re-exported
 /// from the engine.
@@ -46,10 +45,12 @@ pub use tono_core::runtime::Priority;
 mod mixer;
 mod output;
 mod sections;
+mod sfx;
 #[cfg(test)]
 mod tests;
 
-use mixer::{Command, Mixer, NO_SECTION, Sampled, State};
+use mixer::{Command, Mixer, NO_SECTION, State};
+use sfx::{Clip, Playback};
 
 /// The engine, re-exported so a downstream game needs only `bevy_tono` as a
 /// dependency — author sounds with [`tono_core::dsl::SoundDoc`] without wiring
@@ -137,9 +138,16 @@ pub mod review {
     }
 }
 
-/// A registered sound — a `SoundDoc` loaded into the engine, ready to play.
-#[derive(Clone, Copy, Debug)]
-pub struct Sound(PatchId);
+// Opaque handles never alias the same slot in another Bevy world. Their
+// numeric values do not enter the synthesis, variation or voice-stealing order.
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A sound registered with one audio resource and its clones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Sound(u64);
 
 /// A sounding voice — one playing instance of a [`Sound`].
 #[derive(Clone, Copy, Debug)]
@@ -242,13 +250,6 @@ struct Inner {
     /// Ids and names handed out here, in the order the mixer receives them.
     /// The audio callback never takes this lock.
     registry: Mutex<Registry>,
-    /// One rendered voice per played [`Sound`], so a replay renders nothing.
-    voices: Mutex<HashMap<PatchId, PreparedVoice>>,
-    /// One rendered buffer per [`Sound`] played with a rate or a lowpass.
-    samples: Mutex<HashMap<PatchId, Arc<[f32]>>>,
-    /// The silent engine voice a resampled voice holds its place with.
-    slot: PreparedVoice,
-    next_voice: AtomicU64,
     /// The variation generator's state (xorshift32).
     random: AtomicU32,
     /// The queue to the prewarm worker, started on the first prewarm.
@@ -258,14 +259,10 @@ struct Inner {
     sample_rate: u32,
 }
 
-/// The game side's copy of what it has registered with the mixer.
+/// Registered sounds and the game side's view of the music configuration.
 struct Registry {
-    /// Every loaded patch, in mixer order, so a voice can be prepared here
-    /// and rendered off the audio thread. Never mixed.
-    engine: Engine,
-    /// Each sound's doc at the device rate, to render its sample buffer.
-    docs: HashMap<PatchId, SoundDoc>,
-    variations: HashMap<PatchId, Variation>,
+    /// Each clip owns a single lazy stereo render, shared by every playback rate.
+    sounds: HashMap<Sound, Arc<Clip>>,
     sections: Vec<String>,
     instruments: usize,
     tempo: (f32, u32),
@@ -285,26 +282,16 @@ impl TonoAudio {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(State::default());
         let mixer = Mixer::new(sample_rate, rx, state.clone(), config);
-        let mut engine = Engine::new(sample_rate);
-        let slot_patch = mixer::load_slot(&mut engine);
-        let mut slot = engine.prepare(slot_patch).expect("just loaded");
-        slot.render();
         let audio = TonoAudio {
             inner: Arc::new(Inner {
                 commands: tx,
                 state,
                 registry: Mutex::new(Registry {
-                    engine,
-                    docs: HashMap::new(),
-                    variations: HashMap::new(),
+                    sounds: HashMap::new(),
                     sections: Vec::new(),
                     instruments: 0,
                     tempo: (0.0, 4),
                 }),
-                voices: Mutex::default(),
-                samples: Mutex::default(),
-                slot,
-                next_voice: AtomicU64::new(1),
                 random: AtomicU32::new(0x7f4a_7c15),
                 prewarm: std::sync::OnceLock::new(),
                 prewarm_workers: std::sync::atomic::AtomicUsize::new(0),
@@ -322,37 +309,29 @@ impl TonoAudio {
     /// Load a `SoundDoc` once (resampled to the device rate) so it can be played
     /// cheaply and repeatedly.
     pub fn register(&self, doc: &SoundDoc) -> Sound {
-        let mut d = doc.clone();
-        d.sample_rate = self.inner.sample_rate;
-        // Load and send under one lock, so both engines number it the same.
-        let mut registry = lock(&self.inner.registry);
-        let patch = registry.engine.load(&d);
-        registry.docs.insert(patch, d.clone());
-        self.send(Command::Load(Box::new(d)));
-        Sound(patch)
+        self.register_with(doc, Variation::default())
     }
 
-    /// [`register`](Self::register) a sound that varies a little on every
-    /// play — pitch, pan and level, within `variation`'s ranges.
+    /// Register a sound whose pitch, pan and level vary within the given ranges.
     pub fn register_with(&self, doc: &SoundDoc, variation: Variation) -> Sound {
-        let sound = self.register(doc);
-        if variation != Variation::default() {
-            let mut registry = lock(&self.inner.registry);
-            registry.variations.insert(sound.0, variation);
-        }
+        let mut doc = doc.clone();
+        doc.sample_rate = self.inner.sample_rate;
+        let sound = Sound(next_id());
+        let clip = Arc::new(Clip::new(doc, variation));
+        lock(&self.inner.registry).sounds.insert(sound, clip);
         sound
     }
 
-    /// Queue `sound` to render on bevy_tono's prewarm worker, so its first
-    /// play costs the game thread nothing. One long-lived worker serves every
-    /// prewarm in order, however many a game queues at launch.
+    fn clip(&self, sound: Sound) -> Option<Arc<Clip>> {
+        lock(&self.inner.registry).sounds.get(&sound).cloned()
+    }
+
+    /// Queue `sound` to render during loading. One background worker handles
+    /// all prewarm requests for this resource in order.
     ///
-    /// It renders everything a first play can need: the engine's voice for a
-    /// plain play, and the sound's base buffer for a play with a rate or a
-    /// lowpass. The resample itself needs no render: the audio thread reads
-    /// that one buffer at any rate (linear interpolation, no allocation), so
-    /// every rate shares it. A play that arrives before its prewarm finishes
-    /// renders on its own thread, as without a prewarm.
+    /// Prewarming and playback share a single render. A play arriving while
+    /// prewarming is in progress waits on the calling thread. The audio
+    /// callback only ever receives ready samples.
     pub fn prewarm(&self, sound: Sound) {
         let worker = self
             .inner
@@ -374,8 +353,9 @@ impl TonoAudio {
                 while let Ok(sound) = rx.recv() {
                     let Some(inner) = inner.upgrade() else { return };
                     let audio = TonoAudio { inner };
-                    audio.rendered_voice(sound);
-                    audio.samples(sound);
+                    if let Some(clip) = audio.clip(sound) {
+                        clip.samples();
+                    }
                 }
             })
             .ok();
@@ -403,9 +383,8 @@ impl TonoAudio {
     }
 
     /// `play` with the sound's variation, if it has one, drawn into it.
-    fn varied(&self, sound: Sound, mut play: Play) -> Play {
-        let variation = lock(&self.inner.registry).variations.get(&sound.0).copied();
-        if let Some(v) = variation {
+    fn varied(&self, v: Variation, mut play: Play) -> Play {
+        if v != Variation::default() {
             play.rate *= 1.0 + self.draw() * v.pitch;
             play.pan += self.draw() * v.pan;
             play.gain *= 1.0 - self.draw().abs() * v.level.clamp(0.0, 1.0);
@@ -446,104 +425,26 @@ impl TonoAudio {
     /// Play a sound with per-play controls: gain, pan, rate, lowpass,
     /// priority and looping (see [`Play`]).
     ///
-    /// At rate 1.0 with no lowpass the engine plays the voice, exactly as
-    /// [`play`](Self::play) does. Otherwise a sample player resamples the
-    /// sound's render (linear interpolation) and filters it; that voice still
-    /// holds a silent engine voice, so [`set_max_voices`](Self::set_max_voices)
-    /// and [`Priority`] govern it like any other. The first such play of a
-    /// sound renders its buffer on the calling thread.
-    ///
-    /// A sound registered with [`register_with`](Self::register_with) varies
-    /// on top of these controls.
+    /// Every rate shares the same render. A play carries its own cursor,
+    /// gain, pan and filter state. A registered variation applies on top.
     pub fn play_with(&self, sound: Sound, play: Play) -> Voice {
-        let play = self.varied(sound, play);
-        let how = Spawn {
-            looping: play.looping,
-            priority: play.priority,
-        };
-        let rate = if play.rate.is_finite() && play.rate > 0.0 {
-            play.rate
-        } else {
-            1.0
-        };
-        let pan = if play.pan.is_nan() {
-            0.0
-        } else {
-            play.pan.clamp(-1.0, 1.0)
-        };
-        let gain = play.gain.max(0.0);
-        let lowpass_hz = play.lowpass_hz.filter(|hz| hz.is_finite() && *hz > 0.0);
-        if rate == 1.0 && lowpass_hz.is_none() {
-            return self.spawn(sound, how, gain, pan);
-        }
-        // Not a patch of this engine: nothing to play.
-        let Some(frames) = self.samples(sound) else {
+        let Some(clip) = self.clip(sound) else {
             return Voice::INERT;
         };
-        let voice = self.inner.next_voice.fetch_add(1, Ordering::Relaxed);
-        let sampled = Sampled {
+        let play = self.varied(clip.variation, play);
+        let frames = clip.samples();
+        let voice = Voice(next_id());
+        self.send(Command::Play(Playback::new(
+            voice.0,
             frames,
-            gain,
-            pan,
-            rate,
-            lowpass_hz,
-            looping: play.looping,
-        };
-        self.send(Command::PlaySampled {
-            voice,
-            sampled,
-            slot: self.inner.slot.clone(),
-            priority: play.priority,
-        });
-        Voice(voice)
+            play,
+            self.inner.sample_rate,
+        )));
+        voice
     }
 
-    /// Render the sound here (once), then hand the mixer a voice to start.
-    fn spawn(&self, sound: Sound, how: Spawn, gain: f32, pan: f32) -> Voice {
-        // Not a patch of this engine: nothing to play.
-        let Some(prepared) = self.rendered_voice(sound) else {
-            return Voice::INERT;
-        };
-        let voice = self.inner.next_voice.fetch_add(1, Ordering::Relaxed);
-        self.send(Command::Play {
-            voice,
-            prepared,
-            how,
-            gain,
-            pan,
-        });
-        Voice(voice)
-    }
-
-    /// The sound's interleaved stereo render, rendering it here the first time.
-    fn samples(&self, sound: Sound) -> Option<Arc<[f32]>> {
-        if let Some(frames) = lock(&self.inner.samples).get(&sound.0) {
-            return Some(frames.clone());
-        }
-        let doc = lock(&self.inner.registry).docs.get(&sound.0)?.clone();
-        let (left, right) = tono_core::player::render_stereo(&doc);
-        let frames: Arc<[f32]> = left
-            .iter()
-            .zip(&right)
-            .flat_map(|(&l, &r)| [l, r])
-            .collect();
-        lock(&self.inner.samples).insert(sound.0, frames.clone());
-        Some(frames)
-    }
-
-    /// The sound's rendered voice, rendering it on this thread the first time.
-    fn rendered_voice(&self, sound: Sound) -> Option<PreparedVoice> {
-        if let Some(voice) = lock(&self.inner.voices).get(&sound.0) {
-            return Some(voice.clone());
-        }
-        let mut voice = lock(&self.inner.registry).engine.prepare(sound.0)?;
-        voice.render();
-        lock(&self.inner.voices).insert(sound.0, voice.clone());
-        Some(voice)
-    }
-
-    /// Cap the voices sounding at once (SFX and beds; music and instruments
-    /// are not counted). The engine's own mechanism: once full, a new voice
+    /// Cap simultaneous SFX and beds. Lowering the cap also applies to
+    /// voices already playing. Once full, a new voice
     /// steals the sounding voice of lowest [`Priority`] — the oldest on a tie
     /// — when that is not above its own, and is dropped otherwise. A stolen
     /// voice fades out over a few milliseconds. Unlimited until called; 0

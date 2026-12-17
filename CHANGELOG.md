@@ -5,6 +5,22 @@ format loosely [Keep a Changelog](https://keepachangelog.com). Entries begin
 from the point this file was added — earlier releases live in the crates.io
 version history and the git log.
 
+## 0.8.0 — 2026-12-17
+
+Upgrade the plugin before updating `tono-core` to 1.13. The same public
+playback API works with core 1.12 and 1.13.
+
+- Fixed silent effects on core 1.13. All playback rates and filters share
+  a single stereo render per registered sound. The audio callback receives
+  ready samples and each play has its own cursor, gain, pan and filter.
+- Concurrent first plays and prewarming share that render. A first play can
+  wait for a render already running on the prewarm worker.
+- A sound or voice from another Bevy world can no longer affect this one.
+- Lowering the voice cap keeps the highest priorities and the newest voices
+  on ties. A burst of steals has room for one extra budget of fading voices.
+- Updated examples to use engine 5. Corrected the declared Rust minimum to
+  1.95, which the existing Bevy 0.19 dependency requires.
+
 ## 0.7.0 — 2026-10-18
 
 Requires tono-core 1.12. The 0.6 API keeps compiling and mixing the same;

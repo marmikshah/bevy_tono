@@ -1,16 +1,20 @@
 # bevy_tono
 
-A [Bevy](https://bevyengine.org) plugin for the [tono](https://github.com/marmikshah/tono)
-sound engine — fire deterministic SFX and drive adaptive music straight from
-your game systems. No cpal/threads to wire up yourself.
+Play deterministic sound effects and adaptive music from [Bevy](https://bevyengine.org)
+systems. Register a sound once, trigger it on a game event, and let
+[tono](https://github.com/marmikshah/tono) handle rendering and playback.
+
+## Play a sound on Space
+
+This example uses Bevy 0.19 and Rust 1.95 or newer. `bevy_tono` re-exports
+`tono_core`. The example uses `serde_json` to read a sound recipe.
 
 ```toml
 [dependencies]
-bevy_tono = "0.6"
+bevy = "0.19"
+bevy_tono = "0.8"
+serde_json = "1"
 ```
-
-That's the only dependency you need — `bevy_tono` re-exports the engine, so
-`SoundDoc` and friends are reachable as `bevy_tono::tono_core::…`.
 
 ```rust
 use bevy::prelude::*;
@@ -30,23 +34,35 @@ fn main() {
 }
 
 fn setup(mut commands: Commands, audio: Res<TonoAudio>) {
-    let doc: SoundDoc = serde_json::from_str(/* a SoundDoc */).unwrap();
-    let blip = audio.register(&doc);      // load once
+    let doc: SoundDoc = serde_json::from_str(r#"{
+        "name": "blip", "duration": 0.15, "engine": 5,
+        "root": { "type": "mul", "inputs": [
+            { "type": "sine", "freq": 880 },
+            { "type": "env", "a": 0.002, "d": 0.08, "s": 0.0, "r": 0.02 }
+        ] }
+    }"#).expect("valid blip");
+    let blip = audio.register(&doc);
+    audio.prewarm(blip);
     commands.insert_resource(Blip(blip));
-
-    audio.music_layer(&pad, 0.0);         // always-on stem
-    audio.music_layer(&shimmer, 0.6);     // swells in as intensity rises
 }
 
 fn on_jump(keys: Res<ButtonInput<KeyCode>>, audio: Res<TonoAudio>, blip: Res<Blip>) {
     if keys.just_pressed(KeyCode::Space) {
-        audio.play(blip.0);               // one-shot SFX
+        audio.play(blip.0);
     }
-    // audio.set_intensity(threat_level); // reactive music
 }
 ```
 
-Run the demo: `cargo run --example play`.
+Run `cargo run --example play` in this repository to hear the effect over
+an adaptive music bed.
+
+### Upgrading from 0.7
+
+Update to `bevy_tono` 0.8 **before** resolving `tono-core` 1.13. The 0.7
+plugin prepared effects on a different engine from the one playing them.
+Core 1.13 rejects those voices, so effects could go silent. Version 0.8
+works with both core 1.12 and 1.13 using the same game code. Engine 5
+remains the default. Recipes with `"engine": 6` require core 1.13.
 
 ## What you get
 
@@ -87,15 +103,19 @@ fn play_note(mut on: MessageWriter<PlayNote>, synth: Res<Synth>) {
 frame. Author a whole song with the catalog + `Song` builder and hand it to
 `play_song`, or play an instrument live — see `cargo run --example keys`.
 
-The audio callback owns the mixer: `TonoAudio` sends it commands down a
-lock-free queue and reads the music clock, section and pause state back from
-atomics, so a game-thread call never blocks or drops output. Every render
-happens on the calling thread before the command is sent, so a long one-shot
-or stinger never gaps the music. A render still costs the calling thread its
-time: `prewarm` a sound (one background worker renders them in turn), or call
-`render_stinger` on a worker (`TonoAudio` is `Clone`). f32, i16 and u16 devices are supported. With no audio device the
-mixer drains in real time into silence, so beats and quantized changes still
-work headless.
+### Rendering and playback
+
+The first play renders a sound at the device rate on the calling thread.
+All plays of that sound share the same stereo samples, even at different
+pitches or filter settings. Each voice has independent playback controls.
+Call `prewarm` during loading to move rendering to a background worker.
+If playback catches a render in progress, the calling thread waits for it.
+
+The audio callback receives ready samples. It keeps mixing while the game
+renders other sounds. You can also call `render_stinger` on a worker with a
+clone of `TonoAudio`. The plugin supports f32, i16 and u16 devices. Without
+a device the mixer advances in real time so beats and scheduled changes
+still work in headless games.
 
 ## Using it in a game
 
@@ -120,7 +140,7 @@ Per-play controls, variation and a voice cap:
 ```rust
 let step = audio.register_with(&doc, Variation { pitch: 0.03, pan: 0.2, level: 0.1 });
 audio.prewarm(step);                     // render on the prewarm worker, ready for any rate
-audio.set_max_voices(24);                // the engine's cap: lowest priority, oldest, goes first
+audio.set_max_voices(24);                // lowest priority first, oldest on a tie
 
 audio.play_with(step, Play {
     rate: 1.1,                           // pitch and length together (a resample)
@@ -169,20 +189,21 @@ cargo run --example keys  # A–K play a live instrument
 On Linux, Bevy's examples need `libasound2-dev libudev-dev libwayland-dev
 libxkbcommon-dev`.
 
-`src/lib.rs` holds the public API: `TonoPlugin`, `TonoConfig`, `TonoAudio`,
-`Play`, the messages and the `review` module. `src/mixer.rs` is the mixer the
-callback owns (the `Command`s it applies, the sample player for resampled
-voices, the limiter), `src/sections.rs` the section player, and
-`src/output.rs` the cpal thread and the headless drain. `src/tests.rs` drives a
-mixer directly, with no device or thread, including a copy of the 0.6 bus the
-mix is checked against sample for sample. The demos are in `examples/`.
+The public API lives in `src/lib.rs`. The callback owns the mixer in
+`src/mixer.rs`. Sound caching, playback and voice limits live in `src/sfx.rs`.
+See `src/sections.rs` for music sections and `src/output.rs` for device and
+headless output. Tests in `src/tests.rs` drive the mixer directly and compare
+it sample for sample with the 0.6 bus.
 
-To work on tono-core alongside the plugin, point cargo at a local checkout,
-and don't commit it (a release refuses a `[patch]`):
+To test core 1.13 from a sibling checkout without changing the manifest,
+use a command-line override. Verify the selected version and path before
+running the suite.
 
-```toml
-[patch.crates-io]
-tono-core = { path = "../tono/crates/tono-core" }
+```sh
+core="patch.crates-io.tono-core.path=\"$(cd ../tono && pwd)/crates/tono-core\""
+cargo update --config "$core" -p tono-core --precise 1.13.0
+cargo tree --config "$core" -i tono-core
+cargo test --config "$core" --locked
 ```
 
 **Releasing.** Bump `version` in `Cargo.toml` and date its

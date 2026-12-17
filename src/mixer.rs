@@ -9,13 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::sections::{Sections, SectionsLayer};
+use crate::sfx::{Playback, Voices};
 use crate::{Limiter, SectionEntry, TonoConfig};
 use tono_core::adaptive::{AdaptiveMusic, LoopBuffer, Quantize, Stinger};
-use tono_core::dsl::{Node, SoundDoc};
 use tono_core::instrument::{Instrument, Note};
-use tono_core::runtime::{
-    AudioSource, Engine, InstanceHandle, PatchId, PreparedVoice, Priority, Spawn, Tween,
-};
+use tono_core::runtime::AudioSource;
 
 /// The most commands one block applies, so a flood of them cannot starve the
 /// output; the rest wait for the next block.
@@ -28,50 +26,12 @@ pub(crate) const NO_SECTION: usize = usize::MAX;
 /// chunk and the headless drain without allocating on the audio thread.
 const SCRATCH_FRAMES: usize = 1024;
 
-/// The engine's declick for a stolen voice; a resampled voice whose slot was
-/// stolen fades over the same time.
-const DECLICK_MS: f32 = 5.0;
-
 /// How long a master gain change ramps.
 const MASTER_RAMP_MS: f32 = 10.0;
 
-/// Load the silent looping patch a resampled voice holds its engine slot
-/// with. Both the game side's engine and the mixer's load it first, so it
-/// has the same id in each.
-pub(crate) fn load_slot(engine: &mut Engine) -> PatchId {
-    let mut doc = SoundDoc::new("bevy_tono-slot", Node::Mix { inputs: Vec::new() });
-    doc.duration = 0.01;
-    doc.sample_rate = engine.sample_rate();
-    engine.load(&doc)
-}
-
-/// A resampled or filtered voice as the game side builds it.
-pub(crate) struct Sampled {
-    /// The sound's render, interleaved stereo at the device rate.
-    pub(crate) frames: Arc<[f32]>,
-    pub(crate) gain: f32,
-    pub(crate) pan: f32,
-    pub(crate) rate: f32,
-    pub(crate) lowpass_hz: Option<f32>,
-    pub(crate) looping: bool,
-}
-
 /// One change for the mixer, built (and rendered) on the sending thread.
 pub(crate) enum Command {
-    Load(Box<SoundDoc>),
-    Play {
-        voice: u64,
-        prepared: PreparedVoice,
-        how: Spawn,
-        gain: f32,
-        pan: f32,
-    },
-    PlaySampled {
-        voice: u64,
-        sampled: Sampled,
-        slot: PreparedVoice,
-        priority: Priority,
-    },
+    Play(Playback),
     Stop(u64),
     MaxVoices(usize),
     Gain(u64, f32),
@@ -138,21 +98,17 @@ impl State {
     }
 }
 
-/// The SFX engine, the adaptive music bed and the live instruments, summed to
+/// Sound effects, the adaptive music bed and live instruments, summed to
 /// stereo. Owned by the audio callback (or the headless drain).
 pub(crate) struct Mixer {
     commands: Receiver<Command>,
     state: Arc<State>,
     sample_rate: u32,
-    pub(crate) engine: Engine,
+    pub(crate) voices: Voices,
     pub(crate) music: AdaptiveMusic,
     /// The bed's first layer; only this thread touches it.
     sections: Arc<Mutex<Sections>>,
     instruments: Vec<Instrument>,
-    /// The engine instance behind each live `Voice` id.
-    voices: Vec<(u64, InstanceHandle)>,
-    /// Voices the sample player mixes (a rate or a lowpass).
-    pub(crate) sampled: Vec<SampledVoice>,
     scratch: Vec<f32>,
     master_gain: Ramp,
     music_gain: Ramp,
@@ -173,8 +129,6 @@ impl Mixer {
         state: Arc<State>,
         config: &TonoConfig,
     ) -> Self {
-        let mut engine = Engine::new(sample_rate);
-        load_slot(&mut engine);
         // The sections play as the bed's first layer, always at full gain.
         let sections = Arc::new(Mutex::new(Sections::new(sample_rate)));
         let mut music = AdaptiveMusic::new(sample_rate);
@@ -183,12 +137,10 @@ impl Mixer {
             commands,
             state,
             sample_rate,
-            engine,
+            voices: Voices::new(sample_rate),
             music,
             sections,
             instruments: Vec::with_capacity(8),
-            voices: Vec::with_capacity(64),
-            sampled: Vec::with_capacity(64),
             scratch: vec![0.0; SCRATCH_FRAMES * 2],
             master_gain: Ramp::new(1.0),
             music_gain: Ramp::new(1.0),
@@ -209,8 +161,7 @@ impl Mixer {
     pub(crate) fn fill(&mut self, out: &mut [f32]) {
         self.apply_commands();
         let len = out.len();
-        self.engine.fill(out); // SFX / one-shots (writes the whole buffer)
-        self.mix_sampled(out);
+        self.voices.fill(out);
         if self.scratch.len() < len {
             self.scratch.resize(len, 0.0);
         }
@@ -255,8 +206,6 @@ impl Mixer {
             o[0] = l.clamp(-1.0, 1.0);
             o[1] = r.clamp(-1.0, 1.0);
         }
-        let engine = &self.engine;
-        self.voices.retain(|&(_, h)| engine.is_active(h));
         self.publish();
     }
 
@@ -272,66 +221,21 @@ impl Mixer {
     fn apply(&mut self, command: Command) {
         let sr = self.sample_rate;
         match command {
-            Command::Load(doc) => {
-                self.engine.load(&doc);
-            }
-            Command::Play {
-                voice,
-                prepared,
-                how,
-                gain,
-                pan,
-            } => {
-                let h = self.engine.spawn_prepared(prepared, how);
-                if gain != 1.0 {
-                    self.engine.set_gain(h, gain, Tween::IMMEDIATE);
-                }
-                if pan != 0.0 {
-                    self.engine.set_pan(h, pan, Tween::IMMEDIATE);
-                }
-                if self.engine.is_active(h) {
-                    self.voices.push((voice, h));
-                }
-            }
-            Command::PlaySampled {
-                voice,
-                sampled,
-                slot,
-                priority,
-            } => {
-                // The engine decides whether the voice may sound, and what it
-                // steals, exactly as for its own voices.
-                let how = Spawn {
-                    looping: true,
-                    priority,
-                };
-                let slot = self.engine.spawn_prepared(slot, how);
-                if self.engine.is_active(slot) {
-                    self.sampled
-                        .push(SampledVoice::new(voice, slot, sampled, sr));
-                }
-            }
-            Command::MaxVoices(max) => self.engine.set_max_voices(max),
+            Command::Play(voice) => self.voices.play(voice),
+            Command::MaxVoices(max) => self.voices.set_max(max),
             Command::Stop(voice) => {
-                if let Some(h) = self.handle(voice) {
-                    self.engine.stop(h, Tween::ms(8.0, sr));
-                } else if let Some(v) = self.sampled_mut(voice) {
+                if let Some(v) = self.voices.get_mut(voice) {
                     v.stop(ms_frames(8.0, sr));
                 }
             }
             Command::Gain(voice, gain) => {
-                if let Some(h) = self.handle(voice) {
-                    self.engine.set_gain(h, gain, Tween::ms(20.0, sr));
-                } else if let Some(v) = self.sampled_mut(voice) {
+                if let Some(v) = self.voices.get_mut(voice) {
                     v.gain.to(gain.max(0.0), ms_frames(20.0, sr));
                 }
             }
             Command::Levels(voice, [l, r], frames) => {
-                let (gain, pan) = gain_and_pan(l, r);
-                if let Some(h) = self.handle(voice) {
-                    self.engine.set_gain(h, gain, Tween::frames(frames));
-                    self.engine.set_pan(h, pan, Tween::frames(frames));
-                } else if let Some(v) = self.sampled_mut(voice) {
+                if let Some(v) = self.voices.get_mut(voice) {
+                    let (gain, pan) = gain_and_pan(l, r);
                     v.gain.to(gain, frames);
                     v.pan.to(pan, frames);
                 }
@@ -407,34 +311,6 @@ impl Mixer {
         }
     }
 
-    fn sampled_mut(&mut self, voice: u64) -> Option<&mut SampledVoice> {
-        self.sampled.iter_mut().find(|v| v.id == voice)
-    }
-
-    /// Add the sample player's voices to `out`. A voice whose engine slot was
-    /// stolen or culled fades out; a finished voice gives its slot back.
-    fn mix_sampled(&mut self, out: &mut [f32]) {
-        let declick = ms_frames(DECLICK_MS, self.sample_rate);
-        let engine = &mut self.engine;
-        self.sampled.retain_mut(|v| {
-            if !v.stopping && !engine.is_active(v.slot) {
-                v.stop(declick);
-            }
-            let sounding = v.mix_into(out);
-            if !sounding {
-                engine.stop(v.slot, Tween::IMMEDIATE);
-            }
-            sounding
-        });
-    }
-
-    pub(crate) fn handle(&self, voice: u64) -> Option<InstanceHandle> {
-        self.voices
-            .iter()
-            .find(|(id, _)| *id == voice)
-            .map(|&(_, h)| h)
-    }
-
     /// Store what the game reads back. The position goes first: a reader that
     /// sees this block's `reset_seen` then sees a post-reset position.
     fn publish(&mut self) {
@@ -508,7 +384,7 @@ fn finite_or_zero(x: f32) -> f32 {
     if x.is_nan() { 0.0 } else { x }
 }
 
-/// `ms` milliseconds in frames, rounded as [`Tween::ms`] rounds.
+/// `ms` milliseconds in frames, rounded as [`tono_core::runtime::Tween::ms`] rounds.
 pub(crate) fn ms_frames(ms: f32, sample_rate: u32) -> u32 {
     (ms / 1000.0 * sample_rate as f32).round().max(0.0) as u32
 }
@@ -531,94 +407,6 @@ pub(crate) fn gain_and_pan(l: f32, r: f32) -> (f32, f32) {
         1.0 - l / r
     };
     (gain, pan)
-}
-
-/// One voice of the sample player: a resampling read head over a sound's
-/// render, an optional one-pole lowpass, and the engine-style faders.
-pub(crate) struct SampledVoice {
-    id: u64,
-    /// The silent engine voice that holds this voice's place under the cap.
-    slot: InstanceHandle,
-    frames: Arc<[f32]>,
-    /// Read head, in frames.
-    pos: f64,
-    step: f64,
-    looping: bool,
-    /// One-pole coefficient (1.0 = no filter) and its per-channel state.
-    coeff: f32,
-    tone: [f32; 2],
-    gain: Ramp,
-    pan: Ramp,
-    stopping: bool,
-}
-
-impl SampledVoice {
-    fn new(id: u64, slot: InstanceHandle, sampled: Sampled, sample_rate: u32) -> Self {
-        let coeff = sampled.lowpass_hz.map_or(1.0, |hz| {
-            1.0 - (-std::f32::consts::TAU * hz / sample_rate as f32).exp()
-        });
-        SampledVoice {
-            id,
-            slot,
-            frames: sampled.frames,
-            pos: 0.0,
-            step: sampled.rate as f64,
-            looping: sampled.looping,
-            coeff,
-            tone: [0.0; 2],
-            gain: Ramp::new(sampled.gain),
-            pan: Ramp::new(sampled.pan),
-            stopping: false,
-        }
-    }
-
-    fn stop(&mut self, frames: u32) {
-        // Like the engine: a stop never cuts.
-        self.gain.to(0.0, frames.max(1));
-        self.stopping = true;
-    }
-
-    /// Add this voice to `out`; false once it has nothing more to play.
-    fn mix_into(&mut self, out: &mut [f32]) -> bool {
-        let n = self.frames.len() / 2;
-        if n == 0 {
-            return false;
-        }
-        for frame in out.as_chunks_mut::<2>().0 {
-            if self.pos >= n as f64 {
-                if !self.looping {
-                    return false;
-                }
-                self.pos %= n as f64;
-            }
-            let i = self.pos as usize;
-            let next = if i + 1 < n {
-                i + 1
-            } else if self.looping {
-                0
-            } else {
-                i
-            };
-            let t = (self.pos - i as f64) as f32;
-            let mut lr = [0.0f32; 2];
-            for (c, v) in lr.iter_mut().enumerate() {
-                let (a, b) = (self.frames[i * 2 + c], self.frames[next * 2 + c]);
-                let x = a + (b - a) * t;
-                *v = if self.coeff < 1.0 {
-                    self.tone[c] += (x - self.tone[c]) * self.coeff;
-                    self.tone[c]
-                } else {
-                    x
-                };
-            }
-            let g = self.gain.tick();
-            let (lg, rg) = balance(self.pan.tick());
-            frame[0] += lr[0] * g * lg;
-            frame[1] += lr[1] * g * rg;
-            self.pos += self.step;
-        }
-        !(self.stopping && self.gain.at_target())
-    }
 }
 
 /// The output limiter's running gain.

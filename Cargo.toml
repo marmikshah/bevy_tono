@@ -1,8 +1,8 @@
 [package]
 name = "bevy_tono"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MIT"
 description = "Bevy plugin for the tono sound engine — fire deterministic SFX and drive adaptive music straight from your game systems."
 repository = "https://github.com/marmikshah/bevy_tono"
@@ -15,6 +15,7 @@ categories = ["game-development", "multimedia::audio"]
 # here means we don't dictate a platform stack to downstream games.
 [dependencies]
 bevy = { version = "0.19", default-features = false, features = ["std", "bevy_window"] }
+# Keep the existing 1.x floor. Playback supports both 1.12 and 1.13.
 tono-core = "1.12"
 cpal = "0.17.1"
 anyhow = "1.0"
