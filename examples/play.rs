@@ -29,7 +29,7 @@ fn doc(json: &str) -> SoundDoc {
 fn setup(mut commands: Commands, audio: Res<TonoAudio>) {
     // A one-shot SFX.
     let blip = audio.register(&doc(
-        r#"{ "name":"blip", "duration":0.25, "engine":2, "root": { "type":"mul", "inputs": [
+        r#"{ "name":"blip", "duration":0.25, "engine":5, "root": { "type":"mul", "inputs": [
             { "type":"fm", "freq":660, "ratio":2.0, "index":4 },
             { "type":"env", "a":0.002, "d":0.18, "s":0.0, "r":0.05 } ] } }"#,
     ));
@@ -39,7 +39,7 @@ fn setup(mut commands: Commands, audio: Res<TonoAudio>) {
     // swells in as intensity rises.
     audio.music_layer(
         &doc(
-            r#"{ "name":"pad", "duration":2.0, "engine":2, "root": { "type":"chain", "stages": [
+            r#"{ "name":"pad", "duration":2.0, "engine":5, "root": { "type":"chain", "stages": [
             { "type":"sawtooth", "freq":110 },
             { "type":"lowpass", "cutoff":900, "q":0.5 } ] } }"#,
         ),
@@ -47,7 +47,7 @@ fn setup(mut commands: Commands, audio: Res<TonoAudio>) {
     );
     audio.music_layer(
         &doc(
-            r#"{ "name":"shimmer", "duration":2.0, "engine":2, "root": { "type":"chain", "stages": [
+            r#"{ "name":"shimmer", "duration":2.0, "engine":5, "root": { "type":"chain", "stages": [
             { "type":"super", "wave":"sawtooth", "freq":440, "voices":5, "detune_cents":18 },
             { "type":"lowpass", "cutoff":3000, "q":0.4 } ] } }"#,
         ),

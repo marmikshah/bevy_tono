@@ -1,6 +1,6 @@
 use super::*;
 use tono_core::adaptive::AdaptiveMusic;
-use tono_core::runtime::{AudioSource, InstanceHandle, Tween};
+use tono_core::runtime::{AudioSource, Engine, InstanceHandle, PatchId, Spawn, Tween};
 
 fn doc(json: &str) -> SoundDoc {
     serde_json::from_str(json).unwrap()
@@ -8,7 +8,7 @@ fn doc(json: &str) -> SoundDoc {
 
 fn blip() -> SoundDoc {
     doc(
-        r#"{ "name":"blip", "duration":0.1, "engine":2, "root": { "type":"mul", "inputs": [
+        r#"{ "name":"blip", "duration":0.1, "engine":5, "root": { "type":"mul", "inputs": [
             { "type":"sine", "freq":880 },
             { "type":"env", "a":0.002, "d":0.05, "s":0.0, "r":0.02 } ] } }"#,
     )
@@ -16,7 +16,7 @@ fn blip() -> SoundDoc {
 
 fn pad() -> SoundDoc {
     doc(
-        r#"{ "name":"pad", "duration":0.5, "engine":2, "root": { "type":"chain", "stages": [
+        r#"{ "name":"pad", "duration":0.5, "engine":5, "root": { "type":"chain", "stages": [
             { "type":"sawtooth", "freq":110 },
             { "type":"lowpass", "cutoff":900, "q":0.5 } ] } }"#,
     )
@@ -24,7 +24,7 @@ fn pad() -> SoundDoc {
 
 fn long_phrase() -> SoundDoc {
     doc(
-        r#"{ "name":"phrase", "duration":12.0, "engine":2, "root": { "type":"mul", "inputs": [
+        r#"{ "name":"phrase", "duration":12.0, "engine":5, "root": { "type":"mul", "inputs": [
             { "type":"sawtooth", "freq":220 },
             { "type":"env", "a":0.01, "d":2.0, "s":0.6, "r":1.0 } ] } }"#,
     )
@@ -261,7 +261,7 @@ fn ecs_layer_plays_sfx_and_beds_a_song() {
         .write_message(PlaySfx::new(sound).with_gain(0.7));
     app.update();
     pull(&mut mixer, 64);
-    assert_eq!(mixer.engine.active(), 1, "the message reached the mixer");
+    assert_eq!(mixer.voices.len(), 1, "the message reached the mixer");
 
     // play_song: a Song compiles and beds as a looping music layer.
     let mut song = Song::new("bg", 100.0);
@@ -413,7 +413,7 @@ fn play_renders_outside_the_mixer() {
     let (longest, mut mixer) = callback.join().unwrap();
     pull(&mut mixer, 64);
 
-    assert_eq!(mixer.engine.active(), 1, "the phrase plays");
+    assert_eq!(mixer.voices.len(), 1, "the phrase plays");
     assert!(
         longest < render / 2,
         "a block took {longest:?} during a {render:?} render"
@@ -427,7 +427,6 @@ fn the_mixer_never_waits_for_game_side_locks() {
     audio.play(sound);
     // Hold every lock the game side has while the "callback" mixes.
     let _registry = lock(&audio.inner.registry);
-    let _voices = lock(&audio.inner.voices);
     let mixed = std::thread::scope(|s| s.spawn(|| peak(&pull(&mut mixer, 512))).join());
     assert!(mixed.unwrap() > 0.0, "the block mixed with the locks held");
 }
@@ -436,17 +435,17 @@ fn the_mixer_never_waits_for_game_side_locks() {
 fn a_replayed_sound_reuses_its_render() {
     let (audio, mut mixer) = manual();
     let blip_sound = audio.register(&blip());
-    assert!(lock(&audio.inner.voices).is_empty());
+    let clip = audio.clip(blip_sound).unwrap();
+    assert!(!clip.ready());
     audio.play(blip_sound);
+    let samples = clip.samples();
     audio.play_with_gain(blip_sound, 0.5);
     audio.play_looping(blip_sound);
-    {
-        let voices = lock(&audio.inner.voices);
-        assert_eq!(voices.len(), 1, "one render per sound");
-        assert!(voices[&blip_sound.0].is_rendered());
-    }
+    assert!(Arc::ptr_eq(&samples, &clip.samples()));
+    // The cache, our reference and the three queued voices share one render.
+    assert_eq!(Arc::strong_count(&samples), 5);
     pull(&mut mixer, 64);
-    assert_eq!(mixer.engine.active(), 3);
+    assert_eq!(mixer.voices.len(), 3);
 }
 
 #[test]
@@ -609,8 +608,8 @@ fn rate_one_is_bit_identical_to_play() {
 fn rate_resamples_pitch_and_length_together() {
     let (audio, mut mixer) = manual();
     let sound = audio.register(&blip());
-    let rendered = audio.samples(sound).unwrap();
-    let frames = rendered.len() / 2;
+    let rendered = audio.clip(sound).unwrap().samples();
+    let frames = rendered.len();
     audio.play_with(
         sound,
         Play {
@@ -621,15 +620,15 @@ fn rate_resamples_pitch_and_length_together() {
     let out = pull(&mut mixer, frames);
     // At rate 2 every output frame is every second rendered frame, exactly.
     for f in 0..frames / 2 {
-        assert_eq!(out[f * 2], rendered[f * 4], "frame {f}");
+        assert_eq!(out[f * 2..f * 2 + 2], rendered[f * 2], "frame {f}");
     }
     assert!(
         peak(&out[frames..]) == 0.0,
         "and it ends at half the length"
     );
-    assert_eq!(mixer.sampled.len(), 0, "the voice finished");
+    assert_eq!(mixer.voices.processed(), 0, "the voice finished");
     pull(&mut mixer, 1_000);
-    assert_eq!(mixer.engine.active(), 0, "its engine slot is given back");
+    assert_eq!(mixer.voices.len(), 0, "the finished voice stays silent");
 }
 
 #[test]
@@ -694,15 +693,15 @@ fn a_sampled_voice_stops_and_takes_gain() {
         },
     );
     pull(&mut mixer, 48_000); // a 0.5 s doc at half rate, looped past its end
-    assert_eq!(mixer.sampled.len(), 1, "the loop keeps playing");
+    assert_eq!(mixer.voices.processed(), 1, "the loop keeps playing");
     audio.set_gain(voice, 0.0);
     pull(&mut mixer, 2_000);
     assert_eq!(peak(&pull(&mut mixer, 256)), 0.0, "gain 0 silences it");
     audio.stop(voice);
     pull(&mut mixer, 2_000);
-    assert_eq!(mixer.sampled.len(), 0);
+    assert_eq!(mixer.voices.processed(), 0);
     pull(&mut mixer, 1_000);
-    assert_eq!(mixer.engine.active(), 0, "its slot is given back");
+    assert_eq!(mixer.voices.len(), 0, "the stopped voice is retired");
 }
 
 #[test]
@@ -730,8 +729,8 @@ fn play_sfx_builders_reach_the_mixer() {
     app.world_mut().write_message(PlaySfx::new(sound).looping());
     app.update();
     pull(&mut mixer, 64);
-    assert_eq!(mixer.sampled.len(), 1, "the resampled one");
-    assert_eq!(mixer.engine.active(), 2, "its slot and the looping one");
+    assert_eq!(mixer.voices.processed(), 1, "the resampled one");
+    assert_eq!(mixer.voices.len(), 2, "the pitched and looping voices");
 }
 
 #[test]
@@ -770,7 +769,7 @@ fn variation_varies_each_play_and_repeats_each_run() {
         6_000,
     );
     assert_eq!(bits(&pull(&mut mixer, 6_000)), bits(&plain));
-    assert!(mixer.sampled.is_empty(), "the engine plays it, as before");
+    assert!(mixer.voices.len() == 0, "the one-shot finished");
 }
 
 #[test]
@@ -785,7 +784,7 @@ fn variation_stays_in_its_ranges() {
         },
     );
     for _ in 0..500 {
-        let p = audio.varied(sound, Play::default());
+        let p = audio.varied(audio.clip(sound).unwrap().variation, Play::default());
         assert!((0.96..=1.04).contains(&p.rate), "{p:?}");
         assert!((-0.3..=0.3).contains(&p.pan), "{p:?}");
         assert!((0.9..=1.0).contains(&p.gain), "{p:?}");
@@ -815,26 +814,34 @@ fn the_voice_cap_is_respected_by_both_kinds_of_voice() {
         },
     );
     pull(&mut mixer, 64);
-    assert_eq!(mixer.engine.active(), 3);
+    assert_eq!(mixer.voices.len(), 3);
 
     // Full: a normal voice steals the oldest low-priority one.
     audio.play(sound);
     pull(&mut mixer, 1_000);
-    assert_eq!(mixer.engine.active(), 3, "the cap holds");
-    assert_eq!(mixer.sampled.len(), 2, "an engine voice was stolen first");
+    assert_eq!(mixer.voices.len(), 3, "the cap holds");
+    assert_eq!(
+        mixer.voices.processed(),
+        2,
+        "the oldest low priority voice was stolen"
+    );
 
     // Then a resampled normal voice steals the remaining low one.
     audio.play_with(sound, resampled);
     pull(&mut mixer, 1_000);
-    assert_eq!(mixer.engine.active(), 3);
-    assert_eq!(mixer.sampled.len(), 2, "the low resampled voice faded out");
+    assert_eq!(mixer.voices.len(), 3);
+    assert_eq!(
+        mixer.voices.processed(),
+        2,
+        "the low resampled voice faded out"
+    );
 
     // Everything left is normal: a low voice is dropped.
     let dropped = audio.play_with(sound, low);
     pull(&mut mixer, 1_000);
-    assert_eq!(mixer.engine.active(), 3, "the cap holds");
+    assert_eq!(mixer.voices.len(), 3, "the cap holds");
     assert!(
-        mixer.handle(dropped.0).is_none(),
+        mixer.voices.get_mut(dropped.0).is_none(),
         "the low voice never sounded"
     );
 
@@ -847,8 +854,12 @@ fn the_voice_cap_is_respected_by_both_kinds_of_voice() {
         },
     );
     pull(&mut mixer, 1_000);
-    assert_eq!(mixer.engine.active(), 3);
-    assert_eq!(mixer.sampled.len(), 2, "one of the earlier ones made way");
+    assert_eq!(mixer.voices.len(), 3);
+    assert_eq!(
+        mixer.voices.processed(),
+        2,
+        "one of the earlier ones made way"
+    );
 }
 
 #[test]
@@ -916,10 +927,7 @@ fn prewarm_renders_off_the_calling_thread() {
     let start = Instant::now();
     audio.prewarm(phrase);
     let returned = start.elapsed();
-    let ready = |audio: &TonoAudio, sound: Sound| {
-        lock(&audio.inner.voices).contains_key(&sound.0)
-            && lock(&audio.inner.samples).contains_key(&sound.0)
-    };
+    let ready = |audio: &TonoAudio, sound: Sound| audio.clip(sound).unwrap().ready();
     while !ready(&audio, phrase) {
         assert!(
             start.elapsed() < Duration::from_secs(60),
@@ -950,9 +958,17 @@ fn prewarm_renders_off_the_calling_thread() {
         "no render on the first plays"
     );
     pull(&mut mixer, 64);
-    assert_eq!(mixer.engine.active(), 4);
-    assert_eq!(mixer.sampled.len(), 3, "every rate reads the one buffer");
-    assert_eq!(lock(&audio.inner.samples).len(), 1);
+    assert_eq!(mixer.voices.len(), 4);
+    assert_eq!(
+        mixer.voices.processed(),
+        3,
+        "every rate reads the one buffer"
+    );
+    assert_eq!(
+        Arc::strong_count(&audio.clip(phrase).unwrap().samples()),
+        6,
+        "cache, four voices and this reference"
+    );
 }
 
 #[test]
@@ -965,14 +981,14 @@ fn prewarm_uses_one_worker_for_many_sounds() {
         audio.prewarm(s);
     }
     let start = Instant::now();
-    while lock(&audio.inner.samples).len() < sounds.len() {
+    while !sounds.iter().all(|s| audio.clip(*s).unwrap().ready()) {
         assert!(
             start.elapsed() < Duration::from_secs(60),
             "prewarm finished"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(lock(&audio.inner.voices).len(), sounds.len());
+    assert_eq!(lock(&audio.inner.registry).sounds.len(), sounds.len());
     assert_eq!(
         audio.inner.prewarm_workers.load(Ordering::Relaxed),
         1,
@@ -1187,7 +1203,7 @@ fn focus_is_ignored_unless_asked_for() {
 }
 fn tone(freq: u32) -> SoundDoc {
     let mut d = doc(&format!(
-        r#"{{ "name":"t{freq}", "duration":0.5, "engine":2, "root": {{ "type":"sine", "freq":{freq} }} }}"#
+        r#"{{ "name":"t{freq}", "duration":0.5, "engine":5, "root": {{ "type":"sine", "freq":{freq} }} }}"#
     ));
     d.sample_rate = 48_000;
     d
@@ -1291,4 +1307,134 @@ fn focus_loss_fades_before_it_holds() {
         1_000 + 2_160,
         "held after 45 ms"
     );
+}
+
+#[test]
+fn sound_and_voice_handles_do_not_cross_audio_resources() {
+    let (first, _) = manual();
+    let (second, mut mixer) = manual();
+    let local = second.register(&blip());
+    let other = first.register(&blip());
+    for rate in [1.0, 1.5] {
+        let invalid = second.play_with(
+            other,
+            Play {
+                rate,
+                ..Play::default()
+            },
+        );
+        assert_eq!(invalid.0, Voice::INERT.0);
+    }
+    assert_eq!(peak(&pull(&mut mixer, 64)), 0.0);
+    let foreign = first.play_looping(other);
+    second.play_looping(local);
+    second.stop(foreign);
+    second.set_gain(foreign, 0.0);
+    pull(&mut mixer, 4800);
+    assert!(peak(&pull(&mut mixer, 512)) > 0.0);
+}
+
+#[test]
+fn concurrent_first_plays_share_one_render() {
+    let (audio, mut mixer) = manual();
+    let sound = audio.register(&blip());
+    let clip = audio.clip(sound).unwrap();
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for rate in [1.0, 1.25, 0.75, 1.0] {
+            let (audio, start) = (&audio, &start);
+            scope.spawn(move || {
+                start.wait();
+                audio.play_with(
+                    sound,
+                    Play {
+                        rate,
+                        ..Play::default()
+                    },
+                );
+            });
+        }
+    });
+    let samples = clip.samples();
+    assert_eq!(Arc::strong_count(&samples), 6);
+    assert!(peak(&pull(&mut mixer, 512)) > 0.0);
+    pull(&mut mixer, 7000);
+    assert_eq!(Arc::strong_count(&samples), 2);
+}
+
+#[test]
+fn burst_of_steals_keeps_the_newest_equal_priority_voice() {
+    let (audio, mut mixer) = manual();
+    let sound = audio.register(&blip());
+    audio.set_max_voices(1);
+    let mut last = Voice::INERT;
+    for i in 0..100 {
+        last = audio.play_with(
+            sound,
+            Play {
+                rate: if i % 2 == 0 { 1.0 } else { 1.25 },
+                ..Play::default()
+            },
+        );
+    }
+    pull(&mut mixer, 1);
+    assert!(
+        mixer.voices.len() <= 2,
+        "at most one extra voice during the fade"
+    );
+    pull(&mut mixer, 256);
+    assert_eq!(mixer.voices.len(), 1);
+    assert!(mixer.voices.get_mut(last.0).is_some());
+}
+
+#[test]
+fn registered_stereo_matches_the_core_at_the_device_rate() {
+    let (audio, mut mixer) = manual();
+    let mut doc = blip();
+    doc.sample_rate = 22050;
+    doc.stereo = tono_core::dsl::Stereo::Haas { ms: 3.0, pan: 0.0 };
+    let sound = audio.register(&doc);
+    audio.play(sound);
+    doc.sample_rate = 48000;
+    let (left, right) = tono_core::player::render_stereo(&doc);
+    assert_ne!(left, right);
+    let mut out = Vec::new();
+    for size in [1, 31, 511, 257, 4000] {
+        out.extend(pull(&mut mixer, size));
+    }
+    for (i, pair) in out.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!(*pair, [left[i], right[i]], "frame {i}");
+    }
+    assert_eq!(mixer.voices.len(), 0);
+}
+
+#[test]
+fn lowering_the_cap_keeps_highest_priority_and_newest_ties() {
+    let (audio, mut mixer) = manual();
+    let sound = audio.register(&blip());
+    let play = |priority, rate| {
+        audio.play_with(
+            sound,
+            Play {
+                rate,
+                priority,
+                looping: true,
+                ..Play::default()
+            },
+        )
+    };
+    let high = play(Priority::HIGH, 1.25);
+    for _ in 0..32 {
+        play(Priority::NORMAL, 1.0);
+    }
+    let recent = play(Priority::NORMAL, 0.75);
+    play(Priority::LOW, 1.0);
+    pull(&mut mixer, 64);
+    audio.set_max_voices(2);
+    pull(&mut mixer, 1);
+    assert!(mixer.voices.len() <= 4);
+    pull(&mut mixer, 256);
+    assert_eq!(mixer.voices.len(), 2);
+    assert!(mixer.voices.get_mut(high.0).is_some());
+    assert!(mixer.voices.get_mut(recent.0).is_some());
 }
