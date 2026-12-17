@@ -1438,3 +1438,86 @@ fn lowering_the_cap_keeps_highest_priority_and_newest_ties() {
     assert!(mixer.voices.get_mut(high.0).is_some());
     assert!(mixer.voices.get_mut(recent.0).is_some());
 }
+
+#[test]
+fn invalid_gains_leave_the_voice_budget_and_active_fades_untouched() {
+    use std::time::Duration;
+    let render = |invalid: Option<f32>| {
+        let (audio, mut mixer) = manual();
+        let sound = audio.register(&blip());
+        audio.set_max_voices(1);
+        let bed = audio.play_looping(sound);
+        audio.music_layer(&pad(), 0.0);
+        audio.set_master_gain(0.7);
+        audio.set_gain(bed, 0.25);
+        audio.set_music_gain(0.1, Duration::from_millis(25));
+        pull(&mut mixer, 127);
+        if let Some(bad) = invalid {
+            assert_eq!(audio.play_with_gain(sound, bad).0, Voice::INERT.0);
+            audio.set_gain(bed, bad);
+            audio.set_levels(bed, [0.0, bad], Duration::ZERO);
+            audio.set_master_gain(bad);
+            audio.set_music_gain(bad, Duration::ZERO);
+        }
+        pull(&mut mixer, 1600)
+    };
+    let expected = render(None);
+    assert!(peak(&expected) > 0.0);
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert_eq!(bits(&render(Some(bad))), bits(&expected));
+    }
+}
+
+#[test]
+fn filtered_and_limited_playback_is_independent_of_block_size() {
+    let render = |blocks: &[usize]| {
+        let (audio, mut mixer) = TonoAudio::with_mixer(
+            48000,
+            &TonoConfig {
+                limiter: Some(Limiter::default()),
+                ..TonoConfig::default()
+            },
+        );
+        let sound = audio.register(&blip());
+        audio.play_with(
+            sound,
+            Play {
+                rate: 1.125,
+                looping: true,
+                gain: 4.0,
+                lowpass_hz: Some(1600.0),
+                ..Play::default()
+            },
+        );
+        blocks
+            .iter()
+            .flat_map(|&size| pull(&mut mixer, size))
+            .collect::<Vec<_>>()
+    };
+    let uneven = [1, 127, 513, 83, 4096, 1999];
+    let expected = render(&[uneven.iter().sum()]);
+    assert!(peak(&expected) > 0.5);
+    assert_eq!(bits(&render(&uneven)), bits(&expected));
+}
+
+#[test]
+fn an_overflowing_mix_is_silenced_before_the_limiter() {
+    let (audio, mut mixer) = TonoAudio::with_mixer(
+        48000,
+        &TonoConfig {
+            limiter: Some(Limiter::default()),
+            ..TonoConfig::default()
+        },
+    );
+    let sound = audio.register(&blip());
+    let samples = audio.clip(sound).unwrap().samples();
+    let loud = samples.iter().position(|pair| pair[0].abs() > 0.5).unwrap();
+    for _ in 0..4 {
+        audio.play_with_gain(sound, f32::MAX);
+    }
+    let out = pull(&mut mixer, samples.len());
+    assert!(out.iter().all(|s| s.is_finite()));
+    assert_eq!(out[loud * 2], 0.0);
+    audio.play(sound);
+    assert!(peak(&pull(&mut mixer, 1024)) > 0.0);
+}

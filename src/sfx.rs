@@ -161,7 +161,7 @@ impl Playback {
     pub(crate) fn new(id: u64, frames: Arc<[[f32; 2]]>, play: Play, sample_rate: u32) -> Self {
         let lowpass = play.lowpass_hz.filter(|hz| hz.is_finite() && *hz > 0.0);
         let coeff = lowpass.map_or(1.0, |hz| {
-            1.0 - (-std::f32::consts::TAU * hz / sample_rate as f32).exp()
+            -libm::expm1f(-std::f32::consts::TAU * hz / sample_rate as f32)
         });
         let rate = if play.rate.is_finite() && play.rate > 0.0 {
             play.rate

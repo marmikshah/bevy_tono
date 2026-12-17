@@ -18,6 +18,10 @@ playback API works with core 1.12 and 1.13.
 - A sound or voice from another Bevy world can no longer affect this one.
 - Lowering the voice cap keeps the highest priorities and the newest voices
   on ties. A burst of steals has room for one extra budget of fading voices.
+- Invalid gains no longer steal a voice or interrupt a fade. Overflowing
+  output samples are silenced before they reach the limiter.
+- The optional lowpass and limiter use portable Rust math. Their coefficients
+  can differ slightly from the old platform-specific values.
 - Updated examples to use engine 5. Corrected the declared Rust minimum to
   1.95, which the existing Bevy 0.19 dependency requires.
 
